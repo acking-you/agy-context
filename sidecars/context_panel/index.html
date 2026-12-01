@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,opsz,slnt,wdth,wght@0..100,6..144,-10..0,92..100,100..1000&family=Google+Sans+Code:ital,wght@0,300..800;1,300..800&display=swap">
-  <link rel="stylesheet" href="/styles.css?v=1.4.0">
+  <link rel="stylesheet" href="/styles.css?v=1.5.0">
 </head>
 <body>
   <div id="loading" class="loading" aria-live="polite" aria-busy="true">
@@ -68,6 +68,10 @@
             <span id="cache-label" class="meta-label">Last-turn cache</span>
             <span id="cache-val" class="meta-value num">0%</span>
           </div>
+          <div class="meta-item clickable-meta hidden" id="latency-meta" role="button" tabindex="0">
+            <span class="meta-label">Latency</span>
+            <span id="latency-meta-val" class="meta-value num">—</span>
+          </div>
           <span id="checkpoint-pill" class="checkpoint-pill num hidden"></span>
         </div>
       </section>
@@ -97,14 +101,48 @@
         </div>
 
         <div id="cache-inspect-bar" class="cache-inspect num"></div>
+      </section>
+
+      <!-- Per-Request Latency Trajectory (TTFT & Total) + Unified Request Table -->
+      <section id="latency-section" class="cache-card latency-card hidden" aria-label="Per-request TTFT and total completion latency">
+        <div class="cache-head">
+          <div class="cache-title-group">
+            <span class="cache-live-dot latency-dot" aria-hidden="true"></span>
+            <span class="cache-title">Request latency (TTFT &amp; Total)</span>
+            <span id="latency-tps-badge" class="badge num hidden"></span>
+          </div>
+          <div class="cache-legend">
+            <span class="legend-item" title="End-to-end completion time of each LLM request (TTFT + streaming generation)">
+              <span class="legend-line lat-total"></span>Total
+            </span>
+            <span class="legend-item" title="Time To First Token (request start to first streamed token)">
+              <span class="legend-line lat-ttft"></span>TTFT
+            </span>
+          </div>
+        </div>
+
+        <div id="latency-kpi-row" class="cache-kpis num"></div>
+
+        <div id="latency-chart-wrap" class="cache-chart-wrap">
+          <svg id="latency-chart-svg" class="cache-chart-svg" role="img" aria-label="Continuously evolving TTFT and total request duration chart"></svg>
+        </div>
+
+        <div id="latency-inspect-bar" class="cache-inspect num"></div>
 
         <details id="sec-cache-reqs" class="cache-reqs" open>
           <summary class="cache-reqs-head">
             <svg class="chev" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
             <span class="cache-reqs-title">Every request</span>
             <span id="cache-reqs-summary" class="cache-reqs-meta num"></span>
-            <button type="button" id="cache-order-btn" class="order-btn" title="Switch request list sort order">Newest ↓</button>
+            <button type="button" id="cache-order-btn" class="order-btn" title="Cycle sort order: Newest / Chronological / Slowest">Newest ↓</button>
           </summary>
+          <div class="req-col-head num" aria-hidden="true">
+            <span>Req</span>
+            <span>Prompt &amp; cache</span>
+            <span class="num-right">Hit</span>
+            <span class="num-right">TTFT</span>
+            <span class="num-right">Total</span>
+          </div>
           <div id="cache-req-list" class="cache-req-list"></div>
         </details>
       </section>
@@ -198,6 +236,6 @@
     </div>
   </section>
 
-  <script src="/app.js?v=1.4.0"></script>
+  <script src="/app.js?v=1.5.0"></script>
 </body>
 </html>

@@ -26,15 +26,17 @@
     localStorage.removeItem('context_panel_limit');
   } catch {}
 
+  const savedSort = localStorage.getItem('context_panel_req_order');
   const state = {
     etag: '',
     snap: null,
     workspaces: [],
     viewMode: localStorage.getItem('context_panel_view') === 'grid' ? 'grid' : 'bar',
-    reqSortDesc: localStorage.getItem('context_panel_req_order') !== 'asc',
+    reqSortMode: savedSort === 'asc' || savedSort === 'slow' ? savedSort : 'desc',
     hoveredReqIndex: null,
     pinnedReqIndex: null,
     chartGeom: null,
+    latencyGeom: null,
     fallbackConvId: new URLSearchParams(location.search).get('conversationId') || '',
     expandedInline: new Set(), // 'agent' | 'tools'
     hoverKey: null,
@@ -120,6 +122,52 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
     return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function fmtDur(ms, compact = false) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 10000) return `${(ms / 1000).toFixed(compact ? 1 : 2)}s`;
+    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+    const totalSec = Math.round(ms / 1000);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    if (m >= 60) {
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return compact ? `${h}h${rm}m` : `${h}h ${rm}m`;
+    }
+    return compact
+      ? `${m}m${String(s).padStart(2, '0')}s`
+      : `${m}m ${s}s`;
+  }
+
+  function niceLatencyMaxMs(maxMs) {
+    const raw = Math.max(1000, (Number(maxMs) || 0) * 1.08);
+    const stepsMs = [
+      1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000, 30000,
+      40000, 50000, 60000, 80000, 90000, 120000, 150000, 180000, 240000, 300000,
+    ];
+    for (const s of stepsMs) {
+      if (raw <= s) return s;
+    }
+    return Math.ceil(raw / 60000) * 60000;
+  }
+
+  function buildPolylineSegments(items, getVal, xOf, yOf) {
+    const segments = [];
+    let cur = [];
+    for (let i = 0; i < items.length; i++) {
+      const v = getVal(items[i]);
+      if (v != null && Number.isFinite(v)) {
+        cur.push({ i, x: xOf(i), y: yOf(v) });
+      } else if (cur.length > 0) {
+        segments.push(cur);
+        cur = [];
+      }
+    }
+    if (cur.length > 0) segments.push(cur);
+    return segments;
   }
 
   function hitRateTier(r) {
@@ -374,14 +422,19 @@
 
   function renderCacheTrajectory(snap) {
     const sec = $('cache-section');
+    const latSec = $('latency-section');
     const cache = snap.cache || {};
+    const lat = snap.latency || {};
     const requests = Array.isArray(cache.requests) ? cache.requests : [];
     if (requests.length === 0) {
       sec.classList.add('hidden');
+      latSec.classList.add('hidden');
       state.chartGeom = null;
+      state.latencyGeom = null;
       return;
     }
     sec.classList.remove('hidden');
+    latSec.classList.remove('hidden');
 
     const N = requests.length;
     if (state.pinnedReqIndex != null && state.pinnedReqIndex > N) {
@@ -416,7 +469,7 @@
       </div>
       <div class="kpi-box" title="Whole-conversation cumulative cache hit ratio across all ${N} requests">
         <span class="kpi-label">Session total</span>
-        <span class="kpi-val ${sessRatio >= 70 ? 'good' : sessRatio > 0 ? '' : ''}">${sessRatio.toFixed(1)}%</span>
+        <span class="kpi-val ${sessRatio >= 70 ? 'good' : ''}">${sessRatio.toFixed(1)}%</span>
         <span class="kpi-sub">${fmtTok(cache.cumulativeCachedTokens || 0)} cached</span>
       </div>
       <div class="kpi-box" title="Cache hit ratio across requests #2..#${N} (excluding initial cold request #1)">
@@ -431,11 +484,11 @@
       </div>
     `;
 
-    // Build responsive 1:1 SVG chart
+    // Shared horizontal geometry (padL=36, padR=10) so both charts align pixel-for-pixel on #1..#N
     const wrap = $('cache-chart-wrap');
     const W = Math.max(240, Math.round(wrap.clientWidth || 336));
-    const H = 134;
-    const padL = 30;
+    const H = 132;
+    const padL = 36;
     const padR = 10;
     const padT = 10;
     const padB = 20;
@@ -535,14 +588,171 @@
       ${xAxisLabels.join('')}
     `;
 
-    // Render full per-request list (preserving scrollTop)
+    // ---------- 2. Request Latency Trajectory (TTFT & Total) ----------
+    const latWrap = $('latency-chart-wrap');
+    const LW = Math.max(240, Math.round(latWrap.clientWidth || W));
+    const lPlotW = LW - padL - padR;
+    const lxOf = (idx) => (N === 1 ? padL + lPlotW / 2 : padL + (idx / (N - 1)) * lPlotW);
+    const maxObservedMs = Math.max(
+      1000,
+      ...requests.map((r) => Math.max(r.totalMs || 0, r.ttftMs || 0))
+    );
+    const yMaxMs = niceLatencyMaxMs(maxObservedMs);
+    const lyOf = (ms) => padT + (1 - Math.max(0, Math.min(yMaxMs, ms)) / yMaxMs) * plotH;
+
+    state.latencyGeom = { W: LW, H, padL, padR, padT, padB, plotW: lPlotW, plotH, yMaxMs, requests, xOf: lxOf, yOf: lyOf };
+
+    const tpsBadge = $('latency-tps-badge');
+    if (lat.avgOutputTps) {
+      tpsBadge.textContent = `${lat.avgOutputTps} tok/s`;
+      tpsBadge.title = `Average output streaming throughput across completed requests`;
+      tpsBadge.classList.remove('hidden');
+    } else {
+      tpsBadge.classList.add('hidden');
+    }
+
+    const hitVsMissTip =
+      lat.hitAvgTtftMs != null && lat.missAvgTtftMs != null
+        ? ` · Cache hit avg TTFT: ${fmtDur(lat.hitAvgTtftMs)} vs Miss avg TTFT: ${fmtDur(lat.missAvgTtftMs)}`
+        : '';
+
+    $('latency-kpi-row').innerHTML = `
+      <div class="kpi-box" title="Latest request (#${latest.reqIndex}) completion time and TTFT">
+        <span class="kpi-label">Latest #${latest.reqIndex}</span>
+        <span class="kpi-val">${fmtDur(latest.totalMs, true)}</span>
+        <span class="kpi-sub">TTFT ${fmtDur(latest.ttftMs, true)}</span>
+      </div>
+      <div class="kpi-box" title="Median (P50), average, and P90 Time To First Token${esc(hitVsMissTip)}">
+        <span class="kpi-label">P50 TTFT</span>
+        <span class="kpi-val">${lat.ttftCount ? fmtDur(lat.p50TtftMs, true) : '—'}</span>
+        <span class="kpi-sub">${lat.ttftCount ? `P90 ${fmtDur(lat.p90TtftMs, true)} · avg ${fmtDur(lat.avgTtftMs, true)}` : 'no timing'}</span>
+      </div>
+      <div class="kpi-box" title="Median (P50), average, and P90 end-to-end request completion time">
+        <span class="kpi-label">P50 Total</span>
+        <span class="kpi-val">${lat.count ? fmtDur(lat.p50TotalMs, true) : '—'}</span>
+        <span class="kpi-sub">${lat.count ? `P90 ${fmtDur(lat.p90TotalMs, true)} · avg ${fmtDur(lat.avgTotalMs, true)}` : 'no timing'}</span>
+      </div>
+      <div class="kpi-box" title="Cumulative LLM wait time across all requests (TTFT: ${fmtDur(lat.cumulativeTtftMs)}, Gen: ${fmtDur(lat.cumulativeStreamMs)})">
+        <span class="kpi-label">Sum wait</span>
+        <span class="kpi-val">${lat.count ? fmtDur(lat.cumulativeTotalMs, true) : '—'}</span>
+        <span class="kpi-sub">${lat.cumulativeTotalMs > 0 ? `TTFT ${Math.round((lat.cumulativeTtftMs / lat.cumulativeTotalMs) * 100)}% of time` : '—'}</span>
+      </div>
+    `;
+
+    const lyTop = lyOf(yMaxMs).toFixed(1);
+    const lyMid = lyOf(yMaxMs / 2).toFixed(1);
+    const lyBot = lyOf(0).toFixed(1);
+
+    const totalSegs = buildPolylineSegments(requests, (r) => r.totalMs, lxOf, lyOf);
+    const ttftSegs = buildPolylineSegments(requests, (r) => r.ttftMs, lxOf, lyOf);
+
+    const totalPolys = totalSegs
+      .filter((seg) => seg.length > 1)
+      .map((seg) => {
+        const pts = seg.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+        const area = `${seg[0].x.toFixed(1)},${lyBot} ${pts} ${seg[seg.length - 1].x.toFixed(1)},${lyBot}`;
+        return `<polygon points="${area}" fill="url(#latTotalArea)"/><polyline points="${pts}" fill="none" stroke="var(--c-lat-total)" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>`;
+      })
+      .join('');
+
+    const ttftPolys = ttftSegs
+      .filter((seg) => seg.length > 1)
+      .map((seg) => {
+        const pts = seg.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+        const area = `${seg[0].x.toFixed(1)},${lyBot} ${pts} ${seg[seg.length - 1].x.toFixed(1)},${lyBot}`;
+        return `<polygon points="${area}" fill="url(#latTtftArea)"/><polyline points="${pts}" fill="none" stroke="var(--c-lat-ttft)" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"/>`;
+      })
+      .join('');
+
+    const latUserLines = requests
+      .map((r, i) => {
+        if (i === 0 || !r.isUserTurnStart) return '';
+        const x = lxOf(i).toFixed(1);
+        return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${lyBot}" stroke="var(--c-messages)" stroke-opacity="0.22" stroke-width="1" stroke-dasharray="2 2.5"/>`;
+      })
+      .join('');
+
+    const latDots = requests
+      .map((r, i) => {
+        const isLast = i === N - 1;
+        if (dense && !isLast && !r.missReason && !r.isUserTurnStart) return '';
+        const cx = lxOf(i).toFixed(1);
+        const parts = [];
+        if (r.totalMs != null) {
+          const cy = lyOf(r.totalMs).toFixed(1);
+          if (isLast) {
+            parts.push(`<circle cx="${cx}" cy="${cy}" r="5.8" fill="color-mix(in srgb, var(--c-lat-total) 24%, transparent)"/>`);
+          }
+          parts.push(`<circle cx="${cx}" cy="${cy}" r="${dense ? 2.1 : 2.6}" fill="var(--c-lat-total)" stroke="var(--cx-surface)" stroke-width="1.1"/>`);
+        }
+        if (r.ttftMs != null && (!dense || isLast || Boolean(r.missReason))) {
+          const cyT = lyOf(r.ttftMs).toFixed(1);
+          const ttftFill = r.missReason === 'miss' ? 'var(--c-cache-miss)' : 'var(--c-lat-ttft)';
+          parts.push(`<circle cx="${cx}" cy="${cyT}" r="${dense ? 1.9 : 2.3}" fill="${ttftFill}" stroke="var(--cx-surface)" stroke-width="1"/>`);
+        }
+        return parts.join('');
+      })
+      .join('');
+
+    const lxAxisLabels = [];
+    if (N === 1) {
+      lxAxisLabels.push(`<text x="${lxOf(0).toFixed(1)}" y="${H - 4}" text-anchor="middle" class="chart-axis-text">#1</text>`);
+    } else {
+      lxAxisLabels.push(`<text x="${padL}" y="${H - 4}" text-anchor="start" class="chart-axis-text">#1</text>`);
+      if (N >= 5) {
+        const midIdx = Math.floor((N - 1) / 2);
+        lxAxisLabels.push(`<text x="${lxOf(midIdx).toFixed(1)}" y="${H - 4}" text-anchor="middle" class="chart-axis-text">#${requests[midIdx].reqIndex}</text>`);
+      }
+      lxAxisLabels.push(`<text x="${LW - padR}" y="${H - 4}" text-anchor="end" class="chart-axis-text">#${N}</text>`);
+    }
+
+    const latSvg = $('latency-chart-svg');
+    latSvg.setAttribute('viewBox', `0 0 ${LW} ${H}`);
+    latSvg.innerHTML = `
+      <defs>
+        <linearGradient id="latTotalArea" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--c-lat-total)" stop-opacity="0.20"/>
+          <stop offset="100%" stop-color="var(--c-lat-total)" stop-opacity="0.02"/>
+        </linearGradient>
+        <linearGradient id="latTtftArea" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--c-lat-ttft)" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="var(--c-lat-ttft)" stop-opacity="0.02"/>
+        </linearGradient>
+      </defs>
+      <line x1="${padL}" y1="${lyTop}" x2="${LW - padR}" y2="${lyTop}" stroke="var(--cx-border)" stroke-dasharray="2.5 2.5"/>
+      <line x1="${padL}" y1="${lyMid}" x2="${LW - padR}" y2="${lyMid}" stroke="var(--cx-border)" stroke-dasharray="2.5 2.5"/>
+      <line x1="${padL}" y1="${lyBot}" x2="${LW - padR}" y2="${lyBot}" stroke="var(--cx-border)"/>
+      <text x="${padL - 5}" y="${Number(lyTop) + 3}" text-anchor="end" class="chart-axis-text">${esc(fmtDur(yMaxMs, true))}</text>
+      <text x="${padL - 5}" y="${Number(lyMid) + 3}" text-anchor="end" class="chart-axis-text">${esc(fmtDur(yMaxMs / 2, true))}</text>
+      <text x="${padL - 5}" y="${Number(lyBot) + 3}" text-anchor="end" class="chart-axis-text">0s</text>
+      ${latUserLines}
+      ${totalPolys}
+      ${ttftPolys}
+      ${latDots}
+      <line id="latency-crosshair" x1="0" y1="${padT}" x2="0" y2="${lyBot}" stroke="var(--cx-fg-muted)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2" class="hidden"/>
+      <circle id="latency-focus-ttft" cx="0" cy="0" r="3.6" fill="var(--c-lat-ttft)" stroke="var(--cx-surface)" stroke-width="1.4" class="hidden"/>
+      <circle id="latency-focus-total" cx="0" cy="0" r="4.2" fill="var(--c-lat-total)" stroke="var(--cx-surface)" stroke-width="1.6" class="hidden"/>
+      ${lxAxisLabels.join('')}
+    `;
+
+    // ---------- 3. Unified Per-Request Table (preserving scrollTop) ----------
     const listEl = $('cache-req-list');
     const prevScroll = listEl.scrollTop;
     const maxPrompt = Math.max(1, ...requests.map((r) => r.promptTokens));
-    const ordered = state.reqSortDesc ? [...requests].reverse() : requests;
 
-    $('cache-order-btn').textContent = state.reqSortDesc ? 'Newest ↓' : '#1 → #N ↑';
-    $('cache-reqs-summary').textContent = `${fmtTok(cache.cumulativeCachedTokens || 0)} / ${fmtTok(cache.cumulativeInputTokens || 0)} cached`;
+    let ordered;
+    if (state.reqSortMode === 'asc') {
+      ordered = requests;
+      $('cache-order-btn').textContent = '#1 → #N ↑';
+    } else if (state.reqSortMode === 'slow') {
+      ordered = [...requests].sort((a, b) => (b.totalMs ?? -1) - (a.totalMs ?? -1));
+      $('cache-order-btn').textContent = 'Slowest ↓';
+    } else {
+      ordered = [...requests].reverse();
+      $('cache-order-btn').textContent = 'Newest ↓';
+    }
+
+    $('cache-reqs-summary').textContent = `${N} reqs · ${fmtTok(cache.cumulativeCachedTokens || 0)} cached`;
 
     listEl.innerHTML = ordered
       .map((r) => {
@@ -552,24 +762,19 @@
         const uncachedSharePct = Math.max(0, 100 - cachedSharePct);
         const uncachedCls = r.missReason === 'miss' ? ' miss' : r.missReason === 'ttl' ? ' ttl' : '';
         const uBadge = r.isUserTurnStart ? `<span class="uturn-pill" title="User message #${r.userTurn}">U${r.userTurn}</span>` : '';
-        let rightLabel = `${fmtTok(r.cachedTokens)}/${fmtTok(r.promptTokens)}`;
-        if (r.cachedTokens === 0) {
-          if (r.missReason === 'cold') rightLabel = `cold · ${fmtTok(r.promptTokens)}`;
-          else if (r.missReason === 'ttl') rightLabel = `TTL · ${fmtTok(r.promptTokens)}`;
-          else if (r.missReason === 'compacted') rightLabel = `cmp · ${fmtTok(r.promptTokens)}`;
-          else rightLabel = `drop · ${fmtTok(r.promptTokens)}`;
-        }
+        const barTitle = `#${r.reqIndex} (step ${r.stepIndex}): ${fmtTok(r.cachedTokens)} cached + ${fmtTok(r.uncachedTokens)} new = ${fmtTok(r.promptTokens)} prompt · TTFT ${fmtDur(r.ttftMs)} · Total ${fmtDur(r.totalMs)}`;
         return `
-          <div class="req-row" data-req-index="${r.reqIndex}">
+          <div class="req-row" data-req-index="${r.reqIndex}" title="${esc(barTitle)}">
             <span class="req-id-cell">#${r.reqIndex}${uBadge}</span>
-            <span class="req-bar-track" title="#${r.reqIndex}: ${fmtTok(r.cachedTokens)} cached + ${fmtTok(r.uncachedTokens)} uncached = ${fmtTok(r.promptTokens)} prompt">
+            <span class="req-bar-track">
               <span class="req-bar-total" style="width:${totalWidthPct.toFixed(1)}%">
                 <span class="req-bar-cached" style="width:${cachedSharePct.toFixed(1)}%"></span>
                 <span class="req-bar-uncached${uncachedCls}" style="width:${uncachedSharePct.toFixed(1)}%"></span>
               </span>
             </span>
             <span class="req-pct-cell ${tier}">${r.hitRatio.toFixed(1)}%</span>
-            <span class="req-tok-cell">${esc(rightLabel)}</span>
+            <span class="req-ttft-cell">${esc(fmtDur(r.ttftMs, true))}</span>
+            <span class="req-total-cell">${esc(fmtDur(r.totalMs, true))}</span>
           </div>
         `;
       })
@@ -622,6 +827,33 @@
       }
     }
 
+    // Synchronize Latency Chart crosshair & focus dots
+    const lg = state.latencyGeom;
+    const lCross = $('latency-crosshair');
+    const lDotTotal = $('latency-focus-total');
+    const lDotTtft = $('latency-focus-ttft');
+    if (lg && lCross && lDotTotal && lDotTtft) {
+      const lcx = lg.xOf(idx).toFixed(1);
+      lCross.setAttribute('x1', lcx);
+      lCross.setAttribute('x2', lcx);
+      lCross.classList.remove('hidden');
+
+      if (r.totalMs != null) {
+        lDotTotal.setAttribute('cx', lcx);
+        lDotTotal.setAttribute('cy', lg.yOf(r.totalMs).toFixed(1));
+        lDotTotal.classList.remove('hidden');
+      } else {
+        lDotTotal.classList.add('hidden');
+      }
+      if (r.ttftMs != null) {
+        lDotTtft.setAttribute('cx', lcx);
+        lDotTtft.setAttribute('cy', lg.yOf(r.ttftMs).toFixed(1));
+        lDotTtft.classList.remove('hidden');
+      } else {
+        lDotTtft.classList.add('hidden');
+      }
+    }
+
     const tier = hitRateTier(r);
     const clock = fmtClock(r.createdAt);
     const idle = fmtIdle(r.idleSeconds);
@@ -629,6 +861,7 @@
       ? `${r.toolCount} ${r.toolCount === 1 ? 'tool' : 'tools'} (${r.toolNames.slice(0, 2).join(', ')}${r.toolCount > 2 ? '…' : ''})`
       : 'reply';
     const isPinned = state.pinnedReqIndex === r.reqIndex;
+    const pinHtml = isPinned ? '<span class="pin-tag" title="Click chart or row again to unpin">pinned</span>' : '';
 
     $('cache-inspect-bar').innerHTML = `
       <div class="inspect-left">
@@ -637,13 +870,29 @@
         <span class="inspect-muted">step ${r.stepIndex}</span>
         ${clock ? `<span class="inspect-muted">· ${esc(clock)}</span>` : ''}
         ${idle ? `<span class="inspect-muted">· Δt ${esc(idle)}</span>` : ''}
-        <span class="inspect-muted">· ${esc(toolsText)}</span>
-        ${isPinned ? '<span class="pin-tag" title="Click chart or row again to unpin">pinned</span>' : ''}
+        ${pinHtml}
       </div>
       <div class="inspect-right">
         ${reasonBadgeHtml(r)}
         <span class="inspect-hit ${tier}">${r.hitRatio.toFixed(1)}%</span>
-        <span class="inspect-muted">(${fmtTok(r.cachedTokens)} hit + ${fmtTok(r.uncachedTokens)} new = ${fmtTok(r.promptTokens)} · cum ${r.cumulativeHitRatio.toFixed(1)}%)</span>
+        <span class="inspect-muted">(${fmtTok(r.cachedTokens)} hit + ${fmtTok(r.uncachedTokens)} new · cum ${r.cumulativeHitRatio.toFixed(1)}%)</span>
+      </div>
+    `;
+
+    const tpsNote = r.outputTps != null ? ` · ${r.outputTps} tok/s` : '';
+    const outNote = r.outputTokens > 0 ? `out ${fmtTok(r.outputTokens)}${tpsNote}` : esc(toolsText);
+
+    $('latency-inspect-bar').innerHTML = `
+      <div class="inspect-left">
+        <span class="inspect-req">#${r.reqIndex}</span>
+        <span class="inspect-muted">${outNote}</span>
+        <span class="inspect-muted">· ${esc(toolsText)}</span>
+        ${pinHtml}
+      </div>
+      <div class="inspect-right">
+        <span class="inspect-ttft">TTFT ${esc(fmtDur(r.ttftMs))}</span>
+        <span class="inspect-muted">+ gen ${esc(fmtDur(r.streamMs))} =</span>
+        <span class="inspect-total">Total ${esc(fmtDur(r.totalMs))}</span>
       </div>
     `;
 
@@ -931,6 +1180,18 @@
       if (cacheMeta) cacheMeta.title = 'Prompt cache hit ratio on the latest turn';
     }
 
+    const lat = snap.latency || {};
+    const latMeta = $('latency-meta');
+    if (latMeta) {
+      if (lat.lastTtftMs != null || lat.lastTotalMs != null) {
+        $('latency-meta-val').textContent = `${fmtDur(lat.lastTtftMs, true)} / ${fmtDur(lat.lastTotalMs, true)}`;
+        latMeta.title = `Latest turn: TTFT ${fmtDur(lat.lastTtftMs)} · Total ${fmtDur(lat.lastTotalMs)} · Session P50 Total ${fmtDur(lat.p50TotalMs)}`;
+        latMeta.classList.remove('hidden');
+      } else {
+        latMeta.classList.add('hidden');
+      }
+    }
+
     const cpCount = snap.compaction?.count || 0;
     const cpSaved = snap.compaction?.totalSavedTokens || 0;
     const cpPill = $('checkpoint-pill');
@@ -1013,53 +1274,67 @@
     if (state.snap) renderVisuals(state.snap);
   });
 
-  function resolveChartReqFromPointer(clientX) {
-    const g = state.chartGeom;
-    if (!g || !g.requests.length) return null;
-    const rect = $('cache-chart-svg').getBoundingClientRect();
+  function resolveChartReqFromPointer(svgEl, geom, clientX) {
+    if (!geom || !geom.requests.length || !svgEl) return null;
+    const rect = svgEl.getBoundingClientRect();
     if (!rect.width) return null;
-    const relX = ((clientX - rect.left) / rect.width) * g.W;
-    if (g.requests.length === 1) return 1;
-    const ratio = Math.max(0, Math.min(1, (relX - g.padL) / g.plotW));
-    const idx = Math.round(ratio * (g.requests.length - 1));
-    return g.requests[idx]?.reqIndex ?? null;
+    const relX = ((clientX - rect.left) / rect.width) * geom.W;
+    if (geom.requests.length === 1) return 1;
+    const ratio = Math.max(0, Math.min(1, (relX - geom.padL) / geom.plotW));
+    const idx = Math.round(ratio * (geom.requests.length - 1));
+    return geom.requests[idx]?.reqIndex ?? null;
+  }
+
+  function wireChartScrub(wrapEl, svgId, getGeom) {
+    wrapEl.addEventListener('mousemove', (e) => {
+      const reqIdx = resolveChartReqFromPointer($(svgId), getGeom(), e.clientX);
+      if (reqIdx != null && reqIdx !== state.hoveredReqIndex) {
+        state.hoveredReqIndex = reqIdx;
+        updateCacheFocus();
+      }
+    });
+    wrapEl.addEventListener('mouseleave', () => {
+      if (state.hoveredReqIndex != null) {
+        state.hoveredReqIndex = null;
+        updateCacheFocus();
+      }
+    });
+    wrapEl.addEventListener('click', (e) => {
+      const reqIdx = resolveChartReqFromPointer($(svgId), getGeom(), e.clientX);
+      if (reqIdx == null) return;
+      state.pinnedReqIndex = state.pinnedReqIndex === reqIdx ? null : reqIdx;
+      updateCacheFocus();
+      const activeRow = document.querySelector(`#cache-req-list .req-row[data-req-index="${reqIdx}"]`);
+      if (activeRow && state.pinnedReqIndex != null) {
+        activeRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
   }
 
   const chartWrapEl = $('cache-chart-wrap');
-  chartWrapEl.addEventListener('mousemove', (e) => {
-    const reqIdx = resolveChartReqFromPointer(e.clientX);
-    if (reqIdx != null && reqIdx !== state.hoveredReqIndex) {
-      state.hoveredReqIndex = reqIdx;
-      updateCacheFocus();
-    }
-  });
-  chartWrapEl.addEventListener('mouseleave', () => {
-    if (state.hoveredReqIndex != null) {
-      state.hoveredReqIndex = null;
-      updateCacheFocus();
-    }
-  });
-  chartWrapEl.addEventListener('click', (e) => {
-    const reqIdx = resolveChartReqFromPointer(e.clientX);
-    if (reqIdx == null) return;
-    state.pinnedReqIndex = state.pinnedReqIndex === reqIdx ? null : reqIdx;
-    updateCacheFocus();
-    const activeRow = document.querySelector(`#cache-req-list .req-row[data-req-index="${reqIdx}"]`);
-    if (activeRow && state.pinnedReqIndex != null) {
-      activeRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  });
+  const latencyWrapEl = $('latency-chart-wrap');
+  wireChartScrub(chartWrapEl, 'cache-chart-svg', () => state.chartGeom);
+  wireChartScrub(latencyWrapEl, 'latency-chart-svg', () => state.latencyGeom);
 
   $('cache-order-btn').addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    state.reqSortDesc = !state.reqSortDesc;
-    localStorage.setItem('context_panel_req_order', state.reqSortDesc ? 'desc' : 'asc');
+    const orderCycle = ['desc', 'asc', 'slow'];
+    const curIdx = orderCycle.indexOf(state.reqSortMode);
+    state.reqSortMode = orderCycle[(curIdx + 1) % orderCycle.length];
+    localStorage.setItem('context_panel_req_order', state.reqSortMode);
     if (state.snap) renderCacheTrajectory(state.snap);
   });
 
   $('cache-meta').addEventListener('click', () => {
     const sec = $('cache-section');
+    if (sec && !sec.classList.contains('hidden')) {
+      sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  });
+
+  $('latency-meta').addEventListener('click', () => {
+    const sec = $('latency-section');
     if (sec && !sec.classList.contains('hidden')) {
       sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
@@ -1110,7 +1385,11 @@
         state.hoveredReqIndex = reqIdx;
         updateCacheFocus();
       }
-    } else if (state.hoveredReqIndex != null && !e.target.closest('#cache-chart-wrap')) {
+    } else if (
+      state.hoveredReqIndex != null &&
+      !e.target.closest('#cache-chart-wrap') &&
+      !e.target.closest('#latency-chart-wrap')
+    ) {
       state.hoveredReqIndex = null;
       updateCacheFocus();
     }

@@ -166,6 +166,24 @@ function protoText(map, key) {
   }
 }
 
+function protoTimestampMs(map, key) {
+  const tsMap = protoNested(map, key);
+  const sec = protoNum(tsMap, 1);
+  if (sec <= 0) return null;
+  const nanos = protoNum(tsMap, 2);
+  return sec * 1000 + nanos / 1e6;
+}
+
+function percentileSorted(sortedVals, p) {
+  if (!sortedVals.length) return 0;
+  if (sortedVals.length === 1) return sortedVals[0];
+  const pos = (p / 100) * (sortedVals.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sortedVals[lo];
+  return Math.round(sortedVals[lo] + (sortedVals[hi] - sortedVals[lo]) * (pos - lo));
+}
+
 function normalizeModelSlug(rawName) {
   if (!rawName || typeof rawName !== 'string') return '';
   let s = rawName
@@ -305,6 +323,68 @@ function mapPlaceholderEnumToSlug(enumName) {
 }
 
 const convModelCache = new Map(); // convId -> { fp, info }
+const convTimingCache = new Map(); // convId -> { fp, map: Map<stepIdx, { ttftMs, streamMs, totalMs }> }
+
+function readConversationStepTimings(appData, convId) {
+  const dbPath = join(appData, 'conversations', `${convId}.db`);
+  const walPath = `${dbPath}-wal`;
+  const dbSt = statOf(dbPath);
+  const walSt = statOf(walPath);
+  const fp = `${dbSt.mtime}:${dbSt.size}/${walSt.mtime}:${walSt.size}`;
+
+  const hit = convTimingCache.get(convId);
+  if (hit && hit.fp === fp) return hit.map;
+
+  const map = new Map();
+  if (dbSt.isFile && dbSt.size > 0) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const hasSteps = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
+        .get();
+      if (hasSteps) {
+        const rows = db
+          .prepare('SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx ASC')
+          .all();
+        for (const r of rows) {
+          if (typeof r?.idx !== 'number' || !(r.metadata instanceof Uint8Array)) continue;
+          const root = decodeProtoFields(r.metadata);
+          const startMs = protoTimestampMs(root, 1);
+          const firstTokenMs = protoTimestampMs(root, 6);
+          const endMs = protoTimestampMs(root, 7) ?? protoTimestampMs(root, 8);
+          const ttftMs =
+            startMs != null && firstTokenMs != null && firstTokenMs >= startMs
+              ? Math.round(firstTokenMs - startMs)
+              : null;
+          const totalMs =
+            startMs != null && endMs != null && endMs >= startMs
+              ? Math.round(endMs - startMs)
+              : null;
+          const streamMs =
+            firstTokenMs != null && endMs != null && endMs >= firstTokenMs
+              ? Math.round(endMs - firstTokenMs)
+              : totalMs != null && ttftMs != null
+                ? Math.max(0, totalMs - ttftMs)
+                : null;
+          if (ttftMs != null || totalMs != null) {
+            map.set(r.idx, { ttftMs, streamMs, totalMs });
+          }
+        }
+      }
+    } catch {
+      // fall back cleanly if DB is temporarily locked
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+
+  if (convTimingCache.size > 120) convTimingCache.clear();
+  convTimingCache.set(convId, { fp, map });
+  return map;
+}
 
 function detectConversationModel(appData, convId) {
   const dbPath = join(appData, 'conversations', `${convId}.db`);
@@ -1227,6 +1307,7 @@ export async function analyzeConversation(appData, convId, options = {}) {
   }
 
   const modelInfo = detectConversationModel(appData, convId);
+  const stepTimings = readConversationStepTimings(appData, convId);
   const explicitLimit = Number(options.contextLimit);
   const contextLimit =
     Number.isFinite(explicitLimit) && explicitLimit > 0 ? explicitLimit : modelInfo.contextLimit;
@@ -1367,10 +1448,19 @@ export async function analyzeConversation(appData, convId, options = {}) {
 
         const rawToolCalls = Array.isArray(s.tool_calls) ? s.tool_calls : [];
         const toolNames = rawToolCalls.slice(0, 4).map((tc) => tc?.name || 'tool');
+        const stepIdx = s.step_index ?? i;
+        const timing = stepTimings.get(stepIdx) || null;
+        const ttftMs = timing?.ttftMs ?? null;
+        const streamMs = timing?.streamMs ?? null;
+        const totalMs = timing?.totalMs ?? null;
+        const outputTps =
+          streamMs != null && streamMs > 0 && outputTokens > 0
+            ? Number((outputTokens / (streamMs / 1000)).toFixed(1))
+            : null;
 
         const reqEntry = {
           reqIndex,
-          stepIndex: s.step_index ?? i,
+          stepIndex: stepIdx,
           userTurn: Math.max(1, userTurnCounter),
           isUserTurnStart: sawUserSinceLastPlanner || reqIndex === 1,
           promptTokens,
@@ -1381,6 +1471,10 @@ export async function analyzeConversation(appData, convId, options = {}) {
           cumulativeHitRatio,
           idleSeconds,
           missReason,
+          ttftMs,
+          streamMs,
+          totalMs,
+          outputTps,
           model: typeof s.model === 'string' ? s.model : '',
           toolCount: rawToolCalls.length,
           toolNames,
@@ -1808,6 +1902,35 @@ export async function analyzeConversation(appData, convId, options = {}) {
     ? Number(((warmCachedTokens / warmInputTokens) * 100).toFixed(1))
     : 0;
 
+  const ttftVals = [];
+  const totalVals = [];
+  const hitTtftVals = [];
+  const missTtftVals = [];
+  let cumulativeTtftMs = 0;
+  let cumulativeStreamMs = 0;
+  let cumulativeTotalMs = 0;
+  let streamedOutputTokens = 0;
+  for (const r of cacheRequests) {
+    if (r.ttftMs != null) {
+      ttftVals.push(r.ttftMs);
+      cumulativeTtftMs += r.ttftMs;
+      if (r.cachedTokens > 0) hitTtftVals.push(r.ttftMs);
+      else missTtftVals.push(r.ttftMs);
+    }
+    if (r.streamMs != null) {
+      cumulativeStreamMs += r.streamMs;
+      if (r.streamMs > 0 && r.outputTokens > 0) streamedOutputTokens += r.outputTokens;
+    }
+    if (r.totalMs != null) {
+      totalVals.push(r.totalMs);
+      cumulativeTotalMs += r.totalMs;
+    }
+  }
+  const sortedTtft = [...ttftVals].sort((a, b) => a - b);
+  const sortedTotal = [...totalVals].sort((a, b) => a - b);
+  const latestReq = cacheRequests.length ? cacheRequests[cacheRequests.length - 1] : null;
+  const avgOf = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0);
+
   return {
     conversationId: convId,
     found: true,
@@ -1843,6 +1966,31 @@ export async function analyzeConversation(appData, convId, options = {}) {
       unexpectedMissRequests,
       peakHitRatio,
       requests: cacheRequests,
+    },
+    latency: {
+      count: totalVals.length,
+      ttftCount: ttftVals.length,
+      lastTtftMs: latestReq?.ttftMs ?? null,
+      lastStreamMs: latestReq?.streamMs ?? null,
+      lastTotalMs: latestReq?.totalMs ?? null,
+      lastOutputTps: latestReq?.outputTps ?? null,
+      avgTtftMs: avgOf(ttftVals),
+      p50TtftMs: percentileSorted(sortedTtft, 50),
+      p90TtftMs: percentileSorted(sortedTtft, 90),
+      maxTtftMs: sortedTtft.length ? sortedTtft[sortedTtft.length - 1] : 0,
+      avgTotalMs: avgOf(totalVals),
+      p50TotalMs: percentileSorted(sortedTotal, 50),
+      p90TotalMs: percentileSorted(sortedTotal, 90),
+      maxTotalMs: sortedTotal.length ? sortedTotal[sortedTotal.length - 1] : 0,
+      hitAvgTtftMs: hitTtftVals.length ? avgOf(hitTtftVals) : null,
+      missAvgTtftMs: missTtftVals.length ? avgOf(missTtftVals) : null,
+      cumulativeTtftMs,
+      cumulativeStreamMs,
+      cumulativeTotalMs,
+      avgOutputTps:
+        cumulativeStreamMs > 0 && streamedOutputTokens > 0
+          ? Number((streamedOutputTokens / (cumulativeStreamMs / 1000)).toFixed(1))
+          : null,
     },
     compaction: {
       count: checkpoints.length,
